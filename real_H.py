@@ -106,33 +106,64 @@ def H_linear(linear, inp, out):
 import torch
 import torch.nn.functional as F
 
+import torch
+import torch.nn.functional as F
+
 @torch.no_grad()
-def conv2d_gptq_hessian_meanfield_stationary(
+def conv2d_gptq_shared_hessian_meanfield_stationary(
     conv: torch.nn.Conv2d,
-    x_seq: torch.Tensor,          # [T, B, Cin, H, W]
-    s_seq: torch.Tensor,          # [T, B, Cout, Hout, Wout] spikes AFTER the LIF for this conv's output channels
+    x: torch.Tensor,              # [T,B,Cin,H,W] OR [T*B,Cin,H,W]
+    s: torch.Tensor,              # [T,B,Cout,Hout,Wout] spikes (for spike-rate)
     lam: float,                   # leak factor λ
-    center: bool = True,          # center patches like GPTQ often does (optional)
-    return_mean: bool = True,     # average over samples (optional scaling)
+    T: int | None = None,         # required if x is 4D [T*B,...]
+    center: bool = True,
+    return_mean: bool = True,
 ):
     """
-    Stationary mean-field reset (ρ_o = λ(1-p_o)) + GPTQ-style Hessian:
-        H_o ≈ Σ_{t,n} x_eff(t,n,o) x_eff(t,n,o)^T
+    GPTQ-style shared Hessian H (F,F) for Conv2d using stationary mean-field reset.
+
+    Steps:
+      p = mean spike rate over (t,b,o,h,w)
+      rho = lam*(1-p)
+      trace_t = X_t + rho*trace_{t-1}   (X_t are unfolded patches)
+      H = Σ_t trace_t^T trace_t
 
     Returns:
-        H: [Cout, F, F] where F = Cin*Kh*Kw
+      H:   [F,F] where F = Cin*Kh*Kw
+      rho: scalar float tensor
+      p:   scalar float tensor
     """
-    assert x_seq.dim() == 5, "x_seq must be [T,B,Cin,H,W]"
-    assert s_seq.dim() == 5, "s_seq must be [T,B,Cout,Hout,Wout]"
-    T, B, Cin, Hin, Win = x_seq.shape
-    Cout = conv.out_channels
-    assert s_seq.shape[0] == T and s_seq.shape[1] == B and s_seq.shape[2] == Cout
+    # ---- reshape x to [T,B,Cin,H,W] if needed ----
+    if x.dim() == 5:
+        T_, B, Cin, Hin, Win = x.shape
+        if T is not None and T != T_:
+            raise ValueError(f"T mismatch: got T={T}, x has T={T_}")
+        T = T_
+    elif x.dim() == 4:
+        if T is None:
+            raise ValueError("Must provide T if x is 4D [T*B,C,H,W]")
+        TB, Cin, Hin, Win = x.shape
+        if TB % T != 0:
+            raise ValueError(f"TB ({TB}) must be divisible by T ({T})")
+        B = TB // T
+        x = x.view(T, B, Cin, Hin, Win)
+    else:
+        raise ValueError("x must be 4D or 5D")
 
-    # ---- 1) spike rate per output channel (stationary) ----
-    p = s_seq.float().mean(dim=(0, 1, 3, 4))  # [Cout]
-    rho = lam * (1.0 - p)                     # [Cout], in [0,1] typically
+    if s.dim() != 5:
+        raise ValueError("s must be [T,B,Cout,Hout,Wout]")
+    if s.shape[0] != T or s.shape[1] != B:
+        raise ValueError(f"s must match T,B of x. x: {x.shape}, s: {s.shape}")
 
-    # ---- 2) unfold each time-step into patches: X_t = [N, F] ----
+    device = x.device
+    dtype = x.dtype
+
+    # ---- 1) shared stationary spike rate ----
+    p = s.float().mean()                  # scalar
+    rho = lam * (1.0 - p)                 # scalar
+    rho_clamped = float(rho.clamp(0, 1).item())
+
+    # ---- 2) unfold patches per timestep ----
     Kh, Kw = conv.kernel_size
     stride = conv.stride
     padding = conv.padding
@@ -140,36 +171,29 @@ def conv2d_gptq_hessian_meanfield_stationary(
 
     X_list = []
     for t in range(T):
-        xt = x_seq[t]  # [B,Cin,H,W]
-        # Unfold -> [B, F, L], where L = Hout*Wout
-        patches = F.unfold(xt, kernel_size=(Kh, Kw), dilation=dilation, padding=padding, stride=stride)
-        # -> [B*L, F]
-        patches = patches.transpose(1, 2).reshape(-1, Cin * Kh * Kw)
+        xt = x[t]  # [B,Cin,H,W]
+        patches = F.unfold(
+            xt, kernel_size=(Kh, Kw),
+            dilation=dilation, padding=padding, stride=stride
+        )  # [B, F, L]
+        patches = patches.transpose(1, 2).reshape(-1, Cin * Kh * Kw)  # [N,F]
         if center:
             patches = patches - patches.mean(dim=0, keepdim=True)
         X_list.append(patches)
 
-    # Stack time: [T, N, F]
-    X = torch.stack(X_list, dim=0)
-    T, N, Fdim = X.shape
+    X = torch.stack(X_list, dim=0)  # [T,N,F]
+    _, N, Fdim = X.shape
 
-    # ---- 3) build effective patches per output channel via EMA trace ----
-    # x_eff[t] = X[t] + rho*X[t-1] + rho^2*X[t-2] + ...
-    # We do this per o because rho is per output channel.
-    H = torch.zeros((Cout, Fdim, Fdim), device=X.device, dtype=torch.float32)
+    # ---- 3) EMA trace + shared Hessian ----
+    H = torch.zeros((Fdim, Fdim), device=device, dtype=torch.float32)
+    trace = torch.zeros((N, Fdim), device=device, dtype=dtype)
 
-    for o in range(Cout):
-        r = float(rho[o].clamp(0, 1).item())
-        trace = torch.zeros((N, Fdim), device=X.device, dtype=X.dtype)
-        for t in range(T):
-            trace = X[t] + r * trace      # EMA trace
-            # accumulate Hessian
-            # H_o += trace^T trace  (but trace is [N,F], so trace.T @ trace is [F,F]
-            H[o] += (trace.transpose(0, 1) @ trace).float()
+    for t in range(T):
+        trace = X[t] + rho_clamped * trace
+        H += (trace.transpose(0, 1) @ trace).float()
 
     if return_mean:
-        # normalize by number of patch samples accumulated (T*N)
-        H = H / float(T * N)
+        H /= float(T * N)
 
     return H, rho, p
 
